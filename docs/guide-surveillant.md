@@ -24,4 +24,4 @@ Consignez tout événement avec **Consigner un incident** : retard, absence, fra
 
 Le jury saisit les notes et le procès-verbal (**Notes & PV du jury**). Une fois la session clôturée, plus aucune modification n'est possible.
 
-Assistance : **05 54 18 33 78** · assistance@concours.ci
+Assistance : **+225 05 54 18 33 78** · assistance@concours.ci

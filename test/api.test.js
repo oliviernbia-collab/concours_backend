@@ -266,3 +266,72 @@ describe('Documents et exports (M10, M11, M14)', () => {
     assert.ok(pub.items.every((i) => !('status' in i) || i.status === 'approved'));
   });
 });
+
+describe('Photo de profil et messages de contact', () => {
+  test('photo : type réel vérifié, remplacement, suppression, nom non devinable', async () => {
+    const orga = await login('organisation@concours.ci', 'Orga@2027');
+    // PNG 1 × 1 valide (complété pour dépasser le seuil minimal)
+    const png = Buffer.concat([Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'), Buffer.alloc(200)]);
+    const ok = await call('PUT', '/auth/avatar', orga, { image: `data:image/png;base64,${png.toString('base64')}` });
+    assert.equal(ok.status, 200);
+    assert.match(ok.body.avatar_url, /^\/avatars\/[a-f0-9]{32}\.png$/);
+    assert.equal((await call('GET', '/auth/me', orga)).body.user.avatar_url, ok.body.avatar_url);
+    // Texte déguisé en image : refusé
+    const fake = Buffer.from('<script>alert(1)</script>'.repeat(10)).toString('base64');
+    assert.equal((await call('PUT', '/auth/avatar', orga, { image: `data:image/png;base64,${fake}` })).status, 400);
+    // Sans session : refusé ; nom de fichier forgé : 404
+    assert.equal((await call('PUT', '/auth/avatar', null, { image: 'data:image/png;base64,AAAA' })).status, 401);
+    assert.equal((await call('GET', '/avatars/..%2F..%2F.env')).status, 404);
+    assert.equal((await call('DELETE', '/auth/avatar', orga)).body.avatar_url, null);
+    assert.equal((await call('GET', ok.body.avatar_url)).status, 404, 'ancien fichier supprimé du disque');
+  });
+
+  test('contact : envoi, boîte réservée au super administrateur, réponse notifiée', async () => {
+    // Visiteur sans moyen de le recontacter : refusé
+    assert.equal((await call('POST', '/public/contact', null, { name: 'Awa', subject: 'Question', message: 'Bonjour, comment inscrire mon fils ?' })).status, 400);
+    assert.equal((await call('POST', '/public/contact', null, { name: 'Awa', phone: '0700000000', subject: 'Question', message: 'Bonjour, comment inscrire mon fils ?' })).status, 201);
+    const orga = await login('organisation@concours.ci', 'Orga@2027');
+    assert.equal((await call('POST', '/public/contact', orga, { subject: 'Exports', message: 'Je ne trouve pas les exports CSV.' })).status, 201);
+    // Seul l'administrateur lit la boîte
+    assert.equal((await call('GET', '/contact-messages', orga)).status, 403);
+    const admin = await login(process.env.SUPERADMIN_EMAIL, process.env.SUPERADMIN_PASSWORD);
+    const box = (await call('GET', '/contact-messages', admin)).body;
+    assert.ok(box.stats.unread >= 2);
+    assert.ok((await call('GET', '/contact-messages/unread-count', admin)).body.unread >= 2);
+    // Réponse à l'utilisateur connecté → notification
+    const mine = box.data.find((m) => m.subject === 'Exports');
+    const r = await call('PATCH', `/contact-messages/${mine.id}`, admin, { reply: 'Menu Pilotage, puis Exports.' });
+    assert.equal(r.body.notified, true);
+    const notifs = (await call('GET', '/notifications', orga)).body.data;
+    assert.ok(notifs.some((n) => n.title.includes('Exports')));
+  });
+});
+
+describe('Actualités : auteur, modificateur et photo', () => {
+  test('création avec photo, auteur enregistré, modification tracée, photo publique', async () => {
+    const orga = await login('organisation@concours.ci', 'Orga@2027');
+    const admin = await login(process.env.SUPERADMIN_EMAIL, process.env.SUPERADMIN_PASSWORD);
+    const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(300)]).toString('base64');
+    const created = await call('POST', '/content/news', orga, {
+      title: 'Test photo actualité', content: 'Contenu de test suffisamment long.', status: 'published', cover_image: `data:image/jpeg;base64,${jpg}`,
+    });
+    assert.equal(created.status, 201);
+    let n = (await call('GET', `/content/news/${created.body.id}`, orga)).body;
+    assert.match(n.cover_url, /^\/news-images\/[a-f0-9]{32}\.jpg$/);
+    assert.ok(n.author_name, 'auteur enregistré');
+    // Photo visible sans connexion (actualité publique)
+    assert.equal((await call('GET', n.cover_url)).status, 200);
+    // Modification par l'administrateur : photo conservée, modificateur tracé
+    await call('PUT', `/content/news/${n.id}`, admin, { title: 'Test photo actualité', content: 'Contenu modifié suffisamment long.', status: 'published' });
+    const m = (await call('GET', `/content/news/${n.id}`, admin)).body;
+    assert.equal(m.cover_url, n.cover_url, 'photo inchangée si non envoyée');
+    assert.ok(m.updated_by_name && m.updated_at);
+    // Retrait de la photo : fichier supprimé
+    await call('PUT', `/content/news/${n.id}`, admin, { title: 'Test photo actualité', content: 'Contenu modifié suffisamment long.', status: 'published', cover_image: null });
+    assert.equal((await call('GET', n.cover_url)).status, 404);
+    // Sans connexion : publication refusée
+    assert.equal((await call('POST', '/content/news', null, { title: 'xxxxx', content: 'y'.repeat(30) })).status, 401);
+    n = (await call('GET', `/public/news/${(await call('GET', `/content/news/${n.id}`, admin)).body.slug}`)).body;
+    assert.ok(n.author_name.endsWith('.'), 'public : prénom + initiale seulement');
+  });
+});

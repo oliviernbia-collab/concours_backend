@@ -36,4 +36,4 @@ Si un élève subit un incident (coupure, panne), demandez-lui de le signaler de
 - Ne partagez jamais votre compte : chaque responsable doit avoir son propre accès.
 - Les données des élèves sont confidentielles : n'en transmettez pas en dehors de la plateforme.
 
-Assistance : **05 54 18 33 78** · assistance@concours.ci
+Assistance : **+225 05 54 18 33 78** · assistance@concours.ci

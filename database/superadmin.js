@@ -14,6 +14,13 @@ async function ensureSuperAdmin(pool) {
   if (!email || !password) return null; // rien de configuré : on ne crée rien
   const first = process.env.SUPERADMIN_FIRST_NAME || 'Super';
   const last = process.env.SUPERADMIN_LAST_NAME || 'Administrateur';
+  // Robustesse : 12 caractères, majuscule, minuscule, chiffre et symbole (refus en production, avertissement sinon)
+  const weak = [password.length >= 12, /[A-Z]/.test(password), /[a-z]/.test(password), /\d/.test(password), /[^A-Za-z0-9]/.test(password)].filter((ok) => !ok).length;
+  if (weak) {
+    const msg = 'Mot de passe du super administrateur trop faible (attendu : 12 caractères avec majuscule, minuscule, chiffre et symbole).';
+    if (process.env.NODE_ENV === 'production') throw new Error(msg);
+    console.warn(`⚠️  ${msg} Accepté en développement uniquement.`);
+  }
   const hash = bcrypt.hashSync(password, 12);
 
   // Création ou mise à jour (mot de passe réinitialisé, compte réactivé et déverrouillé)

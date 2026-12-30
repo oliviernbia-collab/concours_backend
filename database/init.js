@@ -20,6 +20,8 @@ const mysql = require('mysql2/promise');
   const sql = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8').split('db_concours').join(dbName);
   await conn.query(sql);
   await conn.end();
+  // Puis les migrations versionnées : une base neuve est directement à jour
+  await require('./migrate').migrate();
   console.log(`✅ Base ${process.env.DB_NAME || 'db_concours'} créée.`);
 })().catch((e) => {
   console.error('❌', e.message);

@@ -11,6 +11,7 @@ require('dotenv').config({ quiet: true });
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const { encrypt } = require('./backupCrypto');
 
 const DB = process.env.DB_NAME || 'db_concours';
 const DIR = path.join(__dirname, '..', 'storage', 'backups');
@@ -19,6 +20,7 @@ const XAMPP_DUMP = 'C:/xampp/mysql/bin/mysqldump.exe';
 const BIN = process.env.MYSQLDUMP_PATH || (fs.existsSync(XAMPP_DUMP) ? XAMPP_DUMP : 'mysqldump');
 
 if (!/^[A-Za-z0-9_]+$/.test(DB)) throw new Error('DB_NAME invalide');
+if (process.env.NODE_ENV === 'production' && !process.env.BACKUP_ENCRYPTION_KEY) throw new Error('BACKUP_ENCRYPTION_KEY obligatoire en production (sauvegardes chiffrées, §8)');
 fs.mkdirSync(DIR, { recursive: true });
 
 const stamp = new Date().toISOString().slice(0, 16).replace(/[-:]/g, '').replace('T', '-');
@@ -44,10 +46,19 @@ child.on('close', (code) => {
       process.exitCode = 1;
       return;
     }
-    const size = fs.statSync(file).size;
-    console.log(`✅ Sauvegarde créée : ${path.relative(process.cwd(), file)} (${(size / 1024).toFixed(0)} Ko)`);
+    // Chiffrement si une phrase secrète est configurée : le fichier en clair est supprimé aussitôt
+    let final = file;
+    if (process.env.BACKUP_ENCRYPTION_KEY) {
+      final = `${file}.enc`;
+      fs.writeFileSync(final, encrypt(fs.readFileSync(file), process.env.BACKUP_ENCRYPTION_KEY));
+      fs.rmSync(file, { force: true });
+    } else {
+      console.warn('⚠️  Sauvegarde NON chiffrée : définissez BACKUP_ENCRYPTION_KEY dans .env (obligatoire en production).');
+    }
+    const size = fs.statSync(final).size;
+    console.log(`✅ Sauvegarde créée : ${path.relative(process.cwd(), final)} (${(size / 1024).toFixed(0)} Ko)${final.endsWith('.enc') ? ' — chiffrée AES-256-GCM' : ''}`);
     // Rotation : on ne garde que les KEEP dernières sauvegardes de cette base, dans ce dossier uniquement
-    const mine = fs.readdirSync(DIR).filter((n) => n.startsWith(`${DB}-`) && n.endsWith('.sql')).sort();
+    const mine = fs.readdirSync(DIR).filter((n) => n.startsWith(`${DB}-`) && /\.sql(\.enc)?$/.test(n)).sort();
     for (const old of mine.slice(0, Math.max(0, mine.length - KEEP))) {
       fs.rmSync(path.join(DIR, old), { force: true });
       console.log(`   ancienne sauvegarde retirée : ${old}`);

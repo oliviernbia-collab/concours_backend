@@ -46,4 +46,4 @@ Vos certificats apparaissent dans **Mes certificats**. Chacun porte une **réfé
 
 ## Besoin d'aide ?
 
-Assistance : **05 54 18 33 78** · assistance@concours.ci
+Assistance : **+225 05 54 18 33 78** · assistance@concours.ci

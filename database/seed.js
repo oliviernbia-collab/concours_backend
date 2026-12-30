@@ -36,6 +36,11 @@ const OPEN_ANSWERS = [
 ];
 
 (async () => {
+  // Garde-fou : les données de démonstration (mots de passe connus) ne doivent jamais aller en production
+  if (process.env.NODE_ENV === 'production') {
+    console.error('❌ seed.js charge des comptes de démonstration aux mots de passe publics : interdit quand NODE_ENV=production.');
+    process.exit(1);
+  }
   const [[{ n }]] = await pool.query('SELECT COUNT(*) AS n FROM users');
   if (n > 0) {
     console.log('ℹ️  La base contient déjà des données. Lancez « npm run db:reset » pour tout recréer.');
@@ -82,7 +87,7 @@ const OPEN_ANSWERS = [
     await q('INSERT INTO user_roles (user_id, role_id) VALUES ?', [roleCodes.map((c) => [r.insertId, roleId[c]])]);
     return r.insertId;
   };
-  const admin = await mkUser('admin@concours.ci', 'Admin@2027', 'Mamadou', 'KONÉ', ['admin'], '+2250700000001');
+  // Aucun compte administrateur de démonstration : le seul administrateur est le super administrateur du .env
   const orga = await mkUser('organisation@concours.ci', 'Orga@2027', 'Adjoua', "N'GUESSAN", ['organisation'], '+2250700000002');
   const pedago = await mkUser('pedagogie@concours.ci', 'Pedago@2027', 'Kouassi', 'YAO', ['pedagogie'], '+2250700000003');
   const corr1 = await mkUser('correcteur1@concours.ci', 'Jury@2027', 'Mariam', 'TRAORÉ', ['correcteur']);
@@ -528,7 +533,6 @@ Les données collectées sont limitées au strict nécessaire, accessibles aux s
     [orga, 'school', 'Nouvel établissement inscrit', 'Collège Privé Excellence de Dimbokro attend une validation.', addDays(-35)],
     [orga, 'appeal', 'Nouvelle réclamation', 'Réclamation déposée sur « Qualification Français — 3e ».', addDays(0)],
     [pedago, 'appeal', 'Nouvelle réclamation', 'Réclamation déposée sur « Qualification Français — 3e ».', addDays(0)],
-    [admin, 'info', 'Bienvenue', 'La plateforme est prête. Pensez à vérifier les comptes de gestion et le journal d’audit.', addDays(-50)],
   ];
   await q('INSERT INTO notifications (user_id, type, title, body, created_at) VALUES ?', [notifRows]);
 
@@ -549,7 +553,6 @@ Les données collectées sont limitées au strict nécessaire, accessibles aux s
   ${sa ? `Super administrateur : ${sa.email} (mot de passe défini dans .env)
 ` : ''}
   Comptes de démonstration :
-    Administrateur         admin@concours.ci            Admin@2027
     Comité d'organisation  organisation@concours.ci     Orga@2027
     Resp. pédagogique      pedagogie@concours.ci        Pedago@2027
     Correcteurs            correcteur1@concours.ci      Jury@2027   (et correcteur2@)

@@ -9,6 +9,7 @@ require('dotenv').config({ quiet: true });
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const { decrypt } = require('./backupCrypto');
 
 const fileArg = process.argv.slice(2).find((a) => !a.startsWith('--'));
 const confirmed = process.argv.includes('--yes');
@@ -17,7 +18,7 @@ const BIN = process.env.MYSQL_PATH || (fs.existsSync(XAMPP_MYSQL) ? XAMPP_MYSQL 
 
 if (!fileArg) {
   const dir = path.join(__dirname, '..', 'storage', 'backups');
-  const list = fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => n.endsWith('.sql')).sort().reverse() : [];
+  const list = fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => /\.sql(\.enc)?$/.test(n)).sort().reverse() : [];
   console.log('Usage : npm run restore -- <fichier.sql> --yes');
   console.log(list.length ? `Sauvegardes disponibles :\n${list.map((n) => `  storage/backups/${n}`).join('\n')}` : 'Aucune sauvegarde dans storage/backups/.');
   process.exit(0);
@@ -33,7 +34,15 @@ const args = [`--host=${process.env.DB_HOST || '127.0.0.1'}`, `--port=${process.
 const child = spawn(BIN, args, { env: { ...process.env, MYSQL_PWD: process.env.DB_PASSWORD || '' } });
 let errText = '';
 child.stderr.on('data', (d) => { errText += d; });
-fs.createReadStream(file).pipe(child.stdin);
+// Sauvegarde chiffrée : déchiffrée en mémoire (l'étiquette GCM rejette un fichier altéré)
+if (file.endsWith('.enc')) {
+  if (!process.env.BACKUP_ENCRYPTION_KEY) { console.error('❌ BACKUP_ENCRYPTION_KEY requise pour restaurer une sauvegarde chiffrée.'); process.exit(1); }
+  let plain;
+  try { plain = decrypt(fs.readFileSync(file), process.env.BACKUP_ENCRYPTION_KEY); } catch (e) { console.error(`❌ ${e.message}`); process.exit(1); }
+  child.stdin.end(plain);
+} else {
+  fs.createReadStream(file).pipe(child.stdin);
+}
 child.on('error', (e) => { console.error(`❌ Client mysql introuvable (${BIN}) : ${e.message}. Renseignez MYSQL_PATH dans .env.`); process.exitCode = 1; });
 child.on('close', (code) => {
   if (code === 0) console.log(`✅ Base restaurée depuis ${path.basename(file)}.`);

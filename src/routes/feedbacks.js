@@ -7,7 +7,6 @@
  */
 const { Router } = require('express');
 const jwt = require('jsonwebtoken');
-const { rateLimit } = require('express-rate-limit');
 const { z } = require('zod');
 const { query, one } = require('../config/db');
 const { jwtSecret } = require('../config/env');
@@ -27,12 +26,8 @@ const ROLE_LABELS = {
  * -------------------------------------------------------------------------- */
 const publicRouter = Router();
 
-// Anti-abus : 5 avis par heure et par adresse IP au maximum.
-const feedbackLimiter = rateLimit({
-  skip: () => process.env.NODE_ENV === 'test', // désactivé uniquement pendant « npm test »
-  windowMs: 60 * 60 * 1000, limit: 5, standardHeaders: 'draft-8', legacyHeaders: false,
-  message: { error: 'Vous avez envoyé plusieurs avis récemment. Merci de réessayer plus tard.' },
-});
+// Anti-abus : 20 avis par heure par compte ou par IP (voir middleware/rateLimits.js)
+const { feedbackLimiter } = require('../middleware/rateLimits');
 
 const feedbackSchema = z.object({
   author_name: z.string().trim().min(2, 'Nom requis').max(120).optional(),

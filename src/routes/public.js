@@ -37,7 +37,7 @@ router.get('/home', async (_req, res) => {
   );
   const [calendar, news, sponsors] = await Promise.all([
     query('SELECT step, title, start_date, end_date, description FROM calendar_events WHERE edition_id=? ORDER BY step', [eid]),
-    query(`SELECT id, title, slug, excerpt, category, published_at FROM news WHERE status='published' ORDER BY published_at DESC LIMIT 3`),
+    query(`SELECT id, title, slug, excerpt, category, published_at, IF(cover_file IS NULL, NULL, CONCAT('/news-images/', cover_file)) AS cover_url FROM news WHERE status='published' ORDER BY published_at DESC LIMIT 3`),
     query(`SELECT id, name, tier, logo_url, website FROM sponsors WHERE status IN ('signed','active') ORDER BY FIELD(tier,'principal','institutionnel','discipline','technique','media'), name`),
   ]);
   res.json({ edition, stats, calendar, news, sponsors });
@@ -58,12 +58,15 @@ router.get('/calendar', async (_req, res) => {
 
 // GET /public/news — liste des actualités publiées.
 router.get('/news', async (_req, res) => {
-  res.json(await query(`SELECT id, title, slug, excerpt, category, published_at FROM news WHERE status='published' ORDER BY published_at DESC`));
+  res.json(await query(`SELECT id, title, slug, excerpt, category, published_at, IF(cover_file IS NULL, NULL, CONCAT('/news-images/', cover_file)) AS cover_url FROM news WHERE status='published' ORDER BY published_at DESC`));
 });
 
 // GET /public/news/:slug — détail d'une actualité.
 router.get('/news/:slug', async (req, res) => {
-  const n = await one(`SELECT id, title, slug, excerpt, content, category, published_at FROM news WHERE slug=? AND status='published'`, [req.params.slug]);
+  const n = await one(`SELECT n.id, n.title, n.slug, n.excerpt, n.content, n.category, n.published_at,
+            IF(n.cover_file IS NULL, NULL, CONCAT('/news-images/', n.cover_file)) AS cover_url,
+            CONCAT(a.first_name, ' ', LEFT(a.last_name, 1), '.') AS author_name
+       FROM news n LEFT JOIN users a ON a.id = n.author_id WHERE n.slug=? AND n.status='published'`, [req.params.slug]);
   if (!n) throw notFound('Article introuvable');
   res.json(n);
 });

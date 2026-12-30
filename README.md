@@ -82,7 +82,6 @@ npm run superadmin   # crée le compte, ou réinitialise son mot de passe et le 
 
 | Rôle | Identifiant | Mot de passe |
 |---|---|---|
-| Administrateur général | admin@concours.ci | Admin@2027 |
 | Comité d'organisation | organisation@concours.ci | Orga@2027 |
 | Responsable pédagogique | pedagogie@concours.ci | Pedago@2027 |
 | Correcteurs / jury | correcteur1@concours.ci, correcteur2@concours.ci | Jury@2027 |
@@ -135,7 +134,7 @@ renvoyées aux candidats, protection des exports CSV contre l'injection de formu
 
 Chaque fichier commence par un commentaire en français qui décrit son rôle, et chaque bloc
 (route de l'API, composant, fonction, section d'écran) est précédé d'un commentaire explicatif.
-Assistance affichée sur le site et l'application : **05 54 18 33 78** (modifiable dans
+Assistance affichée sur le site et l'application : **+225 05 54 18 33 78** (modifiable dans
 `web/src/utils/contact.js` et `mobile/src/lib/contact.js`).
 
 ## 10. Guides utilisateurs (`docs/`)

@@ -16,10 +16,13 @@ function signToken(user) {
 /** Charge l'utilisateur, ses rôles, son établissement et sa fiche candidat. */
 async function loadUser(id) {
   const user = await one(
-    'SELECT id, email, phone, first_name, last_name, status, token_version, last_login, totp_enabled FROM users WHERE id = ?',
+    'SELECT id, email, phone, first_name, last_name, avatar_file, status, token_version, last_login, totp_enabled FROM users WHERE id = ?',
     [id]
   );
   if (!user) return null;
+  // Photo de profil : chemin relatif à l'API (/api/v1/avatars/<nom aléatoire>), null = initiales
+  user.avatar_url = user.avatar_file ? `/avatars/${user.avatar_file}` : null;
+  delete user.avatar_file;
   const roles = await query(
     'SELECT r.code FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?',
     [id]

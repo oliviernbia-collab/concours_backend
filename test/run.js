@@ -7,7 +7,12 @@
 const { execFileSync, spawnSync } = require('child_process');
 const path = require('path');
 
-const env = { ...process.env, DB_NAME: 'db_concours_test', NODE_ENV: 'test' };
+// Administrateur propre à la base de test (créé par le seed via ensureSuperAdmin) :
+// les tests ne dépendent ni d'un compte de démonstration ni du vrai super administrateur du .env
+const env = {
+  ...process.env, DB_NAME: 'db_concours_test', NODE_ENV: 'test',
+  SUPERADMIN_EMAIL: 'admin.test@concours.ci', SUPERADMIN_PASSWORD: 'Admin@2027-Test!',
+};
 const root = path.join(__dirname, '..');
 
 // Sécurité : on vérifie que la base visée par le schéma est bien la base de test

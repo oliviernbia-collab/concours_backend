@@ -4,7 +4,6 @@
  */
 const router = require('express').Router();
 const bcrypt = require('bcryptjs');
-const { rateLimit } = require('express-rate-limit');
 const { z } = require('zod');
 const { query, one, transaction } = require('../config/db');
 const jwt = require('jsonwebtoken');
@@ -21,14 +20,9 @@ const DUMMY_HASH = bcrypt.hashSync('dummy-password-for-timing', 12);
 const LOCK_MINUTES = 15;
 
 // Limitation des tentatives de connexion : 30 essais / 15 min par adresse IP.
-const loginLimiter = rateLimit({
-  skip: () => process.env.NODE_ENV === 'test', // désactivé uniquement pendant « npm test »
-  windowMs: 15 * 60 * 1000,
-  limit: 30,
-  standardHeaders: 'draft-8',
-  legacyHeaders: false,
-  message: { error: 'Trop de tentatives de connexion. Réessayez dans quelques minutes.' },
-});
+// Limitation : par identifiant + IP, avec un plafond large par IP (voir middleware/rateLimits.js)
+const { loginLimiter: perIdentifier, loginIpCeiling } = require('../middleware/rateLimits');
+const loginLimiter = [loginIpCeiling, perIdentifier];
 
 const loginSchema = z.object({
   identifier: z.string().trim().min(3, 'Identifiant requis').max(160),
@@ -150,6 +144,30 @@ router.post('/change-password', authenticate, validate(pwdSchema), async (req, r
   await audit(req, 'auth.change_password', 'user', req.user.id);
   const user = await one('SELECT id, token_version FROM users WHERE id = ?', [req.user.id]);
   res.json({ ok: true, token: signToken(user) });
+});
+
+/* ----------------------------------------------------------------------------
+ * Photo de profil (tous les utilisateurs connectés)
+ * PUT    /auth/avatar  { image: "data:image/jpeg;base64,…" } : ajoute ou remplace la photo
+ * DELETE /auth/avatar                                          : retire la photo (retour aux initiales)
+ * -------------------------------------------------------------------------- */
+const { saveAvatar, removeAvatar } = require('../utils/avatar');
+
+router.put('/avatar', authenticate, validate(z.object({ image: z.string().min(20).max(180000) })), async (req, res) => {
+  const name = saveAvatar(req.body.image); // contrôle du type réel et de la taille
+  const old = await one('SELECT avatar_file FROM users WHERE id = ?', [req.user.id]);
+  await query('UPDATE users SET avatar_file = ? WHERE id = ?', [name, req.user.id]);
+  removeAvatar(old?.avatar_file);
+  await audit(req, 'user.avatar_update', 'user', req.user.id);
+  res.json({ ok: true, avatar_url: `/avatars/${name}` });
+});
+
+router.delete('/avatar', authenticate, async (req, res) => {
+  const old = await one('SELECT avatar_file FROM users WHERE id = ?', [req.user.id]);
+  await query('UPDATE users SET avatar_file = NULL WHERE id = ?', [req.user.id]);
+  removeAvatar(old?.avatar_file);
+  await audit(req, 'user.avatar_delete', 'user', req.user.id);
+  res.json({ ok: true, avatar_url: null });
 });
 
 /** Inscription publique d'un établissement : dossier en attente de validation administrative. */
