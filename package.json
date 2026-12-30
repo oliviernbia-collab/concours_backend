@@ -1,0 +1,32 @@
+{
+  "name": "concours-backend",
+  "version": "1.0.0",
+  "description": "API REST - Plateforme nationale du Concours Interscolaire d'Excellence (CI)",
+  "main": "src/server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "db:init": "node database/init.js",
+    "db:seed": "node database/seed.js",
+    "db:reset": "node database/init.js && node database/seed.js",
+    "superadmin": "node database/superadmin.js",
+    "backup": "node database/backup.js",
+    "restore": "node database/restore.js",
+    "test": "node test/run.js"
+  },
+  "license": "UNLICENSED",
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "helmet": "^9.0.0",
+    "jsonwebtoken": "^9.0.3",
+    "morgan": "^1.12.1",
+    "mysql2": "^3.27.0",
+    "pdfkit": "^0.21.0",
+    "zod": "^4.6.7"
+  }
+}
