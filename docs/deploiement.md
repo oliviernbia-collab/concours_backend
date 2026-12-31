@@ -19,6 +19,7 @@ Guide destiné à la personne qui installe et maintient la plateforme.
 | `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Stockage des images et vidéos sur Cloudinary (console Cloudinary → Settings → API Keys). Ou une seule ligne `CLOUDINARY_URL=cloudinary://clé:secret@nom`. Vide = stockage local dans `storage/` |
 | `DATA_RETENTION_MONTHS` | Durée de conservation des données nominatives après la fin d'une édition (24 mois par défaut). Ensuite : anonymisation depuis « Pilotage → Données personnelles » |
 | `MFA_ENFORCE`, `MFA_REQUIRED_ROLES` | Double authentification : facultative par défaut ; `MFA_ENFORCE=true` l'impose aux rôles listés (admin, organisation, pédagogie, correcteurs) |
+| `DB_SSL`, `DB_SSL_CA` | Connexion chiffrée (TLS) à MySQL : **obligatoire avec MySQL 8** (sinon erreur « caching_sha2_password … RSA public key »), recommandée partout en production. `DB_SSL_CA` = certificat de l'autorité du serveur |
 | `BACKUP_ENCRYPTION_KEY` | Phrase secrète de chiffrement des sauvegardes (AES-256-GCM), **obligatoire en production**. À conserver aussi hors du serveur : sans elle, les sauvegardes sont illisibles |
 
 ## 2. Mise en production (résumé)

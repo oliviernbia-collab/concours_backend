@@ -30,7 +30,7 @@ if (!confirmed) {
   process.exit(0);
 }
 
-const args = [`--host=${process.env.DB_HOST || '127.0.0.1'}`, `--port=${process.env.DB_PORT || 3306}`, `--user=${process.env.DB_USER || 'root'}`, '--default-character-set=utf8mb4'];
+const args = [`--host=${process.env.DB_HOST || '127.0.0.1'}`, `--port=${process.env.DB_PORT || 3306}`, `--user=${process.env.DB_USER || 'root'}`, ...(process.env.DB_SSL === 'true' ? ['--ssl-mode=VERIFY_IDENTITY', ...(process.env.DB_SSL_CA ? [`--ssl-ca=${process.env.DB_SSL_CA}`] : [])] : []), '--default-character-set=utf8mb4'];
 const child = spawn(BIN, args, { env: { ...process.env, MYSQL_PWD: process.env.DB_PASSWORD || '' } });
 let errText = '';
 child.stderr.on('data', (d) => { errText += d; });

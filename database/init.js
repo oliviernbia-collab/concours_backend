@@ -10,6 +10,7 @@ const mysql = require('mysql2/promise');
     port: Number(process.env.DB_PORT || 3306),
     user: process.env.DB_USER || 'root',
     password: process.env.DB_PASSWORD || '',
+    ssl: require('../src/config/dbSsl').dbSsl(), // TLS si DB_SSL=true
     multipleStatements: true,
   });
   // Le nom de la base vient de DB_NAME (db_concours par défaut, db_concours_test pour les tests)

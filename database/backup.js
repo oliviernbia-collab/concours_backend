@@ -26,7 +26,7 @@ fs.mkdirSync(DIR, { recursive: true });
 const stamp = new Date().toISOString().slice(0, 16).replace(/[-:]/g, '').replace('T', '-');
 const file = path.join(DIR, `${DB}-${stamp}.sql`);
 const args = [
-  `--host=${process.env.DB_HOST || '127.0.0.1'}`, `--port=${process.env.DB_PORT || 3306}`, `--user=${process.env.DB_USER || 'root'}`,
+  `--host=${process.env.DB_HOST || '127.0.0.1'}`, `--port=${process.env.DB_PORT || 3306}`, `--user=${process.env.DB_USER || 'root'}`, ...(process.env.DB_SSL === 'true' ? ['--ssl-mode=VERIFY_IDENTITY', ...(process.env.DB_SSL_CA ? [`--ssl-ca=${process.env.DB_SSL_CA}`] : [])] : []),
   '--single-transaction', '--routines', '--triggers', '--default-character-set=utf8mb4', '--databases', DB,
 ];
 // Le mot de passe passe par l'environnement (MYSQL_PWD) pour ne pas apparaître dans la liste des processus

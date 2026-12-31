@@ -26,6 +26,7 @@ async function migrate({ statusOnly = false, quiet = false } = {}) {
     port: Number(process.env.DB_PORT || 3306),
     user: process.env.DB_USER || 'root',
     password: process.env.DB_PASSWORD || '',
+    ssl: require('../src/config/dbSsl').dbSsl(), // TLS si DB_SSL=true
     database: process.env.DB_NAME || 'db_concours',
     multipleStatements: true,
   });

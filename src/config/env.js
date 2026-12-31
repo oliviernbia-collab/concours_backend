@@ -18,6 +18,7 @@ module.exports = {
     user: process.env.DB_USER || 'root',
     password: process.env.DB_PASSWORD || '',
     database: process.env.DB_NAME,
+    ssl: require('./dbSsl').dbSsl(), // TLS si DB_SSL=true (recommandé en production, requis avec MySQL 8)
   },
   jwtSecret: process.env.JWT_SECRET,
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '8h',

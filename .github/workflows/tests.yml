@@ -31,5 +31,10 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # MySQL 8 : le mode d'authentification par défaut (caching_sha2_password) exige TLS ou l'envoi d'une clé publique,
+      # que le client refuse par sécurité. Pour la base de test JETABLE de l'intégration continue uniquement,
+      # le compte root passe à mysql_native_password (en production : DB_SSL=true, voir docs/deploiement.md).
+      - name: Compte MySQL de test compatible
+        run: docker exec ${{ job.services.mysql.id }} mysql -uroot -pci-root -e "ALTER USER 'root'@'%' IDENTIFIED WITH mysql_native_password BY 'ci-root'; FLUSH PRIVILEGES;"
       - run: npm audit --omit=dev --audit-level=high
       - run: npm test
