@@ -13,6 +13,12 @@ Guide destiné à la personne qui installe et maintient la plateforme.
 | `SUPERADMIN_*` | Compte super administrateur créé par `npm run superadmin` |
 | `MYSQLDUMP_PATH`, `MYSQL_PATH` | Chemins des outils MySQL si ce ne sont pas ceux de XAMPP |
 | `BACKUP_KEEP` | Nombre de sauvegardes conservées (14 par défaut) |
+| `JEKO_API_KEY`, `JEKO_API_KEY_ID`, `JEKO_STORE_ID` | Dons « Je veux soutenir » via Jèko (Dashboard Jèko → Paramètres → API & Webhooks). **Pas d'environnement de test : chaque paiement est réel** |
+| `JEKO_WEBHOOK_SECRET` | Secret du webhook Jèko (affiché une seule fois). URL à déclarer : `https://<api>/api/v1/webhooks/jeko` |
+| `PUBLIC_WEB_URL` | Adresse HTTPS du site (retour du donateur : `/don/merci`) |
+| `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Stockage des images et vidéos sur Cloudinary (console Cloudinary → Settings → API Keys). Ou une seule ligne `CLOUDINARY_URL=cloudinary://clé:secret@nom`. Vide = stockage local dans `storage/` |
+| `DATA_RETENTION_MONTHS` | Durée de conservation des données nominatives après la fin d'une édition (24 mois par défaut). Ensuite : anonymisation depuis « Pilotage → Données personnelles » |
+| `MFA_ENFORCE`, `MFA_REQUIRED_ROLES` | Double authentification : facultative par défaut ; `MFA_ENFORCE=true` l'impose aux rôles listés (admin, organisation, pédagogie, correcteurs) |
 | `BACKUP_ENCRYPTION_KEY` | Phrase secrète de chiffrement des sauvegardes (AES-256-GCM), **obligatoire en production**. À conserver aussi hors du serveur : sans elle, les sauvegardes sont illisibles |
 
 ## 2. Mise en production (résumé)

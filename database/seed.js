@@ -59,19 +59,20 @@ const OPEN_ANSWERS = [
     ['candidat', 'Élève candidat', 'Consulte ses convocations, passe les épreuves et voit ses résultats.'],
     ['sponsor', 'Partenaire / sponsor', 'Accède aux rapports de visibilité et statistiques agrégées.'],
   ];
-  await q('INSERT INTO roles (code, label, description) VALUES ?', [roles]);
+  // Référentiels déjà créés par la migration 007 : INSERT IGNORE (aucun doublon)
+  await q('INSERT IGNORE INTO roles (code, label, description) VALUES ?', [roles]);
   const roleId = Object.fromEntries((await q('SELECT id, code FROM roles')).map((r) => [r.code, r.id]));
 
   const REGIONS = ['Abidjan', 'Yamoussoukro', 'Bas-Sassandra', 'Comoé', 'Denguélé', 'Gôh-Djiboua', 'Lacs', 'Lagunes', 'Montagnes', 'Sassandra-Marahoué', 'Savanes', 'Vallée du Bandama', 'Woroba', 'Zanzan'];
-  await q('INSERT INTO regions (name) VALUES ?', [REGIONS.map((r) => [r])]);
+  await q('INSERT IGNORE INTO regions (name) VALUES ?', [REGIONS.map((r) => [r])]);
   const regionId = Object.fromEntries((await q('SELECT id, name FROM regions')).map((r) => [r.name, r.id]));
 
-  await q("INSERT INTO levels (code, name) VALUES ('3E','3e'), ('TLE','Terminale')");
+  await q("INSERT IGNORE INTO levels (code, name) VALUES ('3E','3e'), ('TLE','Terminale')");
   const lvl = Object.fromEntries((await q('SELECT id, code FROM levels')).map((r) => [r.code, r.id]));
-  await q('INSERT INTO series (level_id, code, name) VALUES ?', [[[lvl.TLE, 'A', 'Série A (littéraire)'], [lvl.TLE, 'C', 'Série C (mathématiques)'], [lvl.TLE, 'D', 'Série D (sciences expérimentales)']]]);
+  await q('INSERT IGNORE INTO series (level_id, code, name) VALUES ?', [[[lvl.TLE, 'A', 'Série A (littéraire)'], [lvl.TLE, 'C', 'Série C (mathématiques)'], [lvl.TLE, 'D', 'Série D (sciences expérimentales)']]]);
   const ser = Object.fromEntries((await q('SELECT id, code FROM series')).map((r) => [r.code, r.id]));
 
-  await q('INSERT INTO subjects (code, name, color, icon) VALUES ?', [[
+  await q('INSERT IGNORE INTO subjects (code, name, color, icon) VALUES ?', [[
     ['FR', 'Français', '#7C3AED', 'feather-pointed'],
     ['EN', 'Anglais', '#0F9D8A', 'language'],
     ['MATH', 'Mathématiques', '#2563EB', 'square-root-variable'],
@@ -175,6 +176,9 @@ Les données collectées sont limitées au strict nécessaire, accessibles aux s
     await q('INSERT INTO school_users (user_id, school_id, function_title, valid_from) VALUES (?,?,?,?)', [uid, r.insertId, i === 0 ? 'Censeur, référent du concours' : 'Responsable du concours', day(addDays(-48))]);
     schools.push({ id: r.insertId, status, uid, region });
   }
+  // Région administrative (31 régions, migration 006) : déduite du nom de région saisi, sinon du chef-lieu
+  await q('UPDATE schools s JOIN admin_regions ar ON ar.name = s.district AND ar.district_id = s.region_id SET s.admin_region_id = ar.id');
+  await q('UPDATE schools s JOIN admin_regions ar ON ar.capital = s.city AND ar.district_id = s.region_id SET s.admin_region_id = ar.id WHERE s.admin_region_id IS NULL');
 
   /* ---------------------------- candidats ---------------------------- */
   const candHash = bcrypt.hashSync('Candidat@2027', 10);
@@ -264,14 +268,17 @@ Les données collectées sont limitées au strict nécessaire, accessibles aux s
     { s: 'FR', l: 'TLE', start: -1, end: 22, scenario: 'open' },
     { s: 'EN', l: 'TLE', start: -1, end: 23, scenario: 'open' },
   ];
+  // Terminale : une épreuve par série où la matière est évaluée (config/series.js), classement séparé par série
+  const { SUBJECTS_BY_SERIES } = require('../src/config/series');
+  const EXPANDED = PLAN.flatMap((p) => (p.l !== 'TLE' ? [p] : Object.keys(SUBJECTS_BY_SERIES).filter((c) => SUBJECTS_BY_SERIES[c].includes(p.s)).map((series) => ({ ...p, series }))));
   const exams = [];
-  for (const p of PLAN) {
+  for (const p of EXPANDED) {
     const isPast = p.end < 0;
     const duration = p.l === 'TLE' ? 60 : 45;
     const r = await q(
-      `INSERT INTO exams (edition_id, subject_id, level_id, phase, title, instructions, duration_minutes, window_start, window_end, max_score, shuffle_questions, status, created_at)
-       VALUES (?,?,?, 'qualification', ?, ?, ?, ?, ?, 100, 1, ?, ?)`,
-      [EID, sub[p.s].id, lvl[p.l], `Qualification ${sub[p.s].name} — ${p.l === 'TLE' ? 'Terminale' : '3e'}`,
+      `INSERT INTO exams (edition_id, subject_id, level_id, series_id, phase, title, instructions, duration_minutes, window_start, window_end, max_score, shuffle_questions, status, created_at)
+       VALUES (?,?,?,?, 'qualification', ?, ?, ?, ?, ?, 100, 1, ?, ?)`,
+      [EID, sub[p.s].id, lvl[p.l], p.series ? ser[p.series] : null, `Qualification ${sub[p.s].name} — ${p.l === 'TLE' ? `Terminale ${p.series}` : '3e'}`,
         `Épreuve individuelle de ${duration} minutes notée sur 100. Les QCM n'ont qu'une seule bonne réponse, sans pénalité. Vos réponses sont sauvegardées automatiquement. Le chronomètre est calculé par le serveur ; à la fin du temps imparti, votre copie est soumise automatiquement. En cas de coupure, reconnectez-vous rapidement : vous reprendrez là où vous vous êtes arrêté.`,
         duration, addDays(p.start, 7, 0), addDays(p.end, 20, 0), isPast ? 'closed' : 'published', addDays(-20)]
     );
@@ -281,14 +288,14 @@ Les données collectées sont limitées au strict nécessaire, accessibles aux s
   }
   // Une épreuve de réserve en brouillon (plan de rotation en cas de fuite)
   await q(
-    `INSERT INTO exams (edition_id, subject_id, level_id, phase, title, duration_minutes, window_start, window_end, status) VALUES (?,?,?, 'qualification', ?, 60, ?, ?, 'draft')`,
-    [EID, sub.MATH.id, lvl.TLE, 'Sujet de réserve — Mathématiques Terminale', addDays(30, 8), addDays(31, 20)]
+    `INSERT INTO exams (edition_id, subject_id, level_id, series_id, phase, title, duration_minutes, window_start, window_end, status) VALUES (?,?,?,?, 'qualification', ?, 60, ?, ?, 'draft')`,
+    [EID, sub.MATH.id, lvl.TLE, ser.C, 'Sujet de réserve — Mathématiques Terminale C', addDays(30, 8), addDays(31, 20)]
   );
 
   /* ---------------------------- copies simulées ---------------------------- */
   const examByKey = (s, l) => exams.find((e) => e.s === s && e.l === l);
   const simulate = async (exam, participation = 0.92) => {
-    const pool_ = students.filter((s) => s.level === exam.l && s.status === 'verified');
+    const pool_ = students.filter((s) => s.level === exam.l && s.status === 'verified' && (!exam.series || s.series === exam.series));
     const attempts = [];
     for (const st of pool_) {
       const isDemo = st === demo3 || st === demoT;

@@ -335,3 +335,351 @@ describe('Actualités : auteur, modificateur et photo', () => {
     assert.ok(n.author_name.endsWith('.'), 'public : prénom + initiale seulement');
   });
 });
+
+describe('Dons « Je veux soutenir » (Jèko simulé)', () => {
+  const http = require('http');
+  const crypto = require('crypto');
+  let mock; let lastBody; const requests = {};
+  before(async () => {
+    // Faux serveur Jèko reproduisant l'API documentée (aucun vrai paiement)
+    mock = http.createServer((req, res) => {
+      let raw = ''; req.on('data', (c) => { raw += c; });
+      req.on('end', () => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.headers['x-api-key'] !== 'k-test' || req.headers['x-api-key-id'] !== 'kid-test') { res.statusCode = 401; return res.end(JSON.stringify({ id: 'unauthorized' })); }
+        if (req.method === 'POST' && req.url === '/partner_api/payment_requests') {
+          lastBody = JSON.parse(raw);
+          const id = crypto.randomUUID();
+          requests[id] = { id, status: 'pending', reference: lastBody.reference };
+          return res.end(JSON.stringify({ ...requests[id], redirectUrl: `https://pay.jeko.africa/pay_request/pr/${id}` }));
+        }
+        const m = /^\/partner_api\/payment_requests\/(.+)$/.exec(req.url);
+        if (m && requests[m[1]]) return res.end(JSON.stringify(requests[m[1]]));
+        res.statusCode = 404; res.end('{}');
+      });
+    }).listen(0);
+    await new Promise((r) => mock.once('listening', r));
+    Object.assign(process.env, { JEKO_API_URL: `http://127.0.0.1:${mock.address().port}`, JEKO_API_KEY: 'k-test', JEKO_API_KEY_ID: 'kid-test', JEKO_STORE_ID: 'store-test', JEKO_WEBHOOK_SECRET: 'whsec-test' });
+  });
+  after(() => mock.close());
+
+  const sign = (body) => crypto.createHmac('sha256', 'whsec-test').update(body).digest('hex');
+  const hook = (body, signature, event = 'TRANSACTION_COMPLETED') => fetch(`${B}/webhooks/jeko`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Jeko-Signature': signature, 'Jeko-Event': event }, body });
+
+  test('don : demande Jèko correcte, confirmation par webhook signé, réservé au super administrateur', async () => {
+    // Validation : montant minimum, opérateur, nom ou anonymat
+    assert.equal((await call('POST', '/public/donations', null, { amount: 50, method: 'wave', name: 'Awa' })).status, 400);
+    assert.equal((await call('POST', '/public/donations', null, { amount: 5000, method: 'paypal', name: 'Awa' })).status, 400);
+    assert.equal((await call('POST', '/public/donations', null, { amount: 5000, method: 'wave' })).status, 400);
+    const r = await call('POST', '/public/donations', null, { amount: 5000, method: 'mtn', name: 'Awa Koné', message: 'Bravo !' });
+    assert.equal(r.status, 201);
+    assert.match(r.body.redirect_url, /^https:\/\/pay\.jeko\.africa\//);
+    // Requête envoyée à Jèko : montant en centimes, XOF, redirect, opérateur choisi
+    assert.equal(lastBody.amountCents, 500000);
+    assert.equal(lastBody.currency, 'XOF');
+    assert.equal(lastBody.storeId, 'store-test');
+    assert.equal(lastBody.paymentDetails.type, 'redirect');
+    assert.equal(lastBody.paymentDetails.data.paymentMethod, 'mtn');
+    assert.ok(lastBody.paymentDetails.data.successUrl.includes(r.body.reference));
+    assert.equal((await call('GET', `/public/donations/${r.body.reference}`)).body.status, 'pending');
+
+    const [d] = await q('SELECT * FROM donations WHERE reference = ?', [r.body.reference]);
+    const tx = JSON.stringify({ id: 'txn_1', amount: { amount: 500000, currency: 'XOF' }, fees: { amount: 7500, currency: 'XOF' }, status: 'success', counterpartLabel: 'Awa K', counterpartIdentifier: '+2250700000000', paymentMethod: 'mtn', transactionType: 'payment', transactionDetails: { id: d.jeko_request_id, reference: d.reference } });
+    // Signature falsifiée : refusée, le don reste en attente
+    assert.equal((await hook(tx, 'deadbeef')).status, 401);
+    assert.equal((await call('GET', `/public/donations/${r.body.reference}`)).body.status, 'pending');
+    // Montant incohérent (signature valide) : refusé
+    const bad = tx.replace('"amount":500000', '"amount":100');
+    assert.equal((await hook(bad, sign(bad))).status, 409);
+    // Webhook valide : don confirmé (et rejoué sans effet : idempotent)
+    assert.equal((await hook(tx, sign(tx))).status, 200);
+    assert.equal((await hook(tx, sign(tx))).status, 200);
+    const [paid] = await q('SELECT status, fees_xof FROM donations WHERE id = ?', [d.id]);
+    assert.equal(paid.status, 'success');
+    assert.equal(paid.fees_xof, 75);
+
+    // Accès : seul le super administrateur voit les dons
+    const orga = await login('organisation@concours.ci', 'Orga@2027');
+    assert.equal((await call('GET', '/donations', orga)).status, 403);
+    assert.equal((await call('GET', '/donations')).status, 401);
+    const sa = await login(process.env.SUPERADMIN_EMAIL, process.env.SUPERADMIN_PASSWORD);
+    assert.equal((await call('GET', '/auth/me', sa)).body.user.is_superadmin, true);
+    const list = (await call('GET', '/donations', sa)).body;
+    assert.equal(list.stats.total_xof, 5000);
+    assert.ok(list.data.some((x) => x.donor_name === 'Awa Koné'));
+    const notifs = (await call('GET', '/notifications', sa)).body.data;
+    assert.equal(notifs.filter((n) => n.title === 'Nouveau don reçu').length, 1, 'une seule notification malgré le webhook rejoué');
+  });
+
+  test('don : sans webhook, la page de retour obtient l’état directement auprès de Jèko', async () => {
+    const r = await call('POST', '/public/donations', null, { amount: 2000, method: 'wave', anonymous: true });
+    const [d] = await q('SELECT jeko_request_id FROM donations WHERE reference = ?', [r.body.reference]);
+    requests[d.jeko_request_id] = { id: d.jeko_request_id, status: 'error', errorReason: 'EXPIRED' };
+    const s = (await call('GET', `/public/donations/${r.body.reference}`)).body;
+    assert.equal(s.status, 'error');
+    assert.equal(s.error_reason, 'EXPIRED');
+    assert.ok(!('donor_name' in s), 'aucune donnée personnelle exposée');
+  });
+});
+
+describe('Éditions : modification des informations et du calendrier', () => {
+  test('nom et dates modifiables, cohérence vérifiée, étape modifiable, droits contrôlés', async () => {
+    const orga = await login('organisation@concours.ci', 'Orga@2027');
+    const [ed] = await q('SELECT * FROM editions ORDER BY year DESC LIMIT 1');
+    // Nom + date de finale (format du navigateur pour les dates-heures)
+    const ok = await call('PUT', `/editions/${ed.id}`, orga, { name: 'Concours Interscolaire d’Excellence 2027 — test', final_date: '2027-05-20', qualif_end: '2027-04-30T18:00' });
+    assert.equal(ok.status, 200);
+    const [after] = await q('SELECT name, final_date, qualif_end, appeal_days FROM editions WHERE id = ?', [ed.id]);
+    assert.equal(after.name, 'Concours Interscolaire d’Excellence 2027 — test');
+    assert.equal(after.appeal_days, ed.appeal_days, 'champ non envoyé conservé');
+    // Incohérences refusées : fin d'inscription avant le début, finale avant la fin des qualifications
+    assert.equal((await call('PUT', `/editions/${ed.id}`, orga, { registration_end: '2020-01-01' })).status, 400);
+    assert.equal((await call('PUT', `/editions/${ed.id}`, orga, { final_date: '2027-04-01' })).status, 400);
+    // Étape du calendrier : modification
+    const [ev] = await q('SELECT * FROM calendar_events WHERE edition_id = ? ORDER BY step LIMIT 1', [ed.id]);
+    const up = await call('PUT', `/editions/${ed.id}/calendar/${ev.id}`, orga, { step: ev.step, title: 'Ouverture des inscriptions (modifiée)', start_date: '2026-11-15', end_date: '2026-11-30' });
+    assert.equal(up.status, 200);
+    assert.equal((await q('SELECT title FROM calendar_events WHERE id = ?', [ev.id]))[0].title, 'Ouverture des inscriptions (modifiée)');
+    assert.equal((await call('PUT', `/editions/${ed.id}/calendar/${ev.id}`, orga, { step: 1, title: 'X fin avant début', start_date: '2026-11-15', end_date: '2026-11-01' })).status, 400);
+    // Un établissement ne peut rien modifier
+    const school = await login('etablissement@concours.ci', 'Ecole@2027');
+    assert.equal((await call('PUT', `/editions/${ed.id}`, school, { name: 'Piratage' })).status, 403);
+    assert.equal((await call('PUT', `/editions/${ed.id}/calendar/${ev.id}`, school, { step: 1, title: 'Piratage', start_date: '2026-11-15' })).status, 403);
+  });
+});
+
+describe('Finale : règles d’absence et de retard (§5.4)', () => {
+  test('tolérance appliquée par le serveur, motifs obligatoires, disqualification réservée, notes des seuls admis', async () => {
+    await q("UPDATE final_events SET start_time = '08:00:00', late_tolerance_minutes = 15, status = 'planned' WHERE id = 1");
+    const conv = await q('SELECT id FROM convocations WHERE final_event_id = 1 ORDER BY id LIMIT 4');
+    // Le test de verrouillage (plus haut) bloque volontairement ce compte : on le débloque
+    await q("UPDATE users SET locked_until = NULL, failed_logins = 0 WHERE email = 'surveillant@concours.ci'");
+    const surv = await login('surveillant@concours.ci', 'Surveil@2027');
+    const orga = await login('organisation@concours.ci', 'Orga@2027');
+    const mark = (tk, c, body) => call('PATCH', `/finals/convocations/${c.id}/attendance`, tk, body);
+    // À l'heure → présent ; 10 min de retard → « en retard (admis) »
+    assert.equal((await mark(surv, conv[0], { status: 'present', arrival_time: '07:55', identity_checked: true })).body.status, 'present');
+    assert.equal((await mark(surv, conv[1], { status: 'present', arrival_time: '08:10' })).body.status, 'late');
+    // 30 min de retard → refusé (au-delà de la tolérance)
+    const tooLate = await mark(surv, conv[2], { status: 'present', arrival_time: '08:30' });
+    assert.equal(tooLate.status, 400);
+    assert.match(tooLate.body.error, /tolérance/);
+    // Absence justifiée : motif obligatoire, incident consigné
+    assert.equal((await mark(surv, conv[2], { status: 'excused' })).status, 400);
+    assert.equal((await mark(surv, conv[2], { status: 'excused', reason: 'Panne du car scolaire, attestation du proviseur' })).status, 200);
+    // Disqualification : refusée au surveillant, acceptée pour l'organisation avec motif
+    assert.equal((await mark(surv, conv[3], { status: 'disqualified', reason: 'Téléphone utilisé pendant l’épreuve' })).status, 403);
+    assert.equal((await mark(orga, conv[3], { status: 'disqualified', reason: 'Téléphone utilisé pendant l’épreuve' })).status, 200);
+    const inc = await q("SELECT category FROM incidents WHERE final_event_id = 1 AND student_id IN (SELECT student_id FROM convocations WHERE id IN (?, ?))", [conv[2].id, conv[3].id]);
+    assert.ok(inc.some((i) => i.category === 'fraude') && inc.some((i) => i.category === 'absence'));
+    // Notes : seuls les admis (présent / en retard) peuvent être notés
+    const pv = 'Jury réuni au complet, épreuve déroulée sans incident majeur.';
+    assert.equal((await call('POST', '/finals/events/1/results', orga, { scores: [{ convocation_id: conv[3].id, score: 90 }], jury_minutes: pv })).status, 400);
+    assert.equal((await call('POST', '/finals/events/1/results', orga, { scores: [{ convocation_id: conv[0].id, score: 88 }, { convocation_id: conv[1].id, score: 75 }], jury_minutes: pv })).status, 200);
+    const ranks = await q('SELECT id, final_rank FROM convocations WHERE id IN (?, ?) ORDER BY final_rank', [conv[0].id, conv[1].id]);
+    assert.deepEqual(ranks.map((r) => r.final_rank), [1, 2]);
+  });
+});
+
+describe('Fuite de sujets : réserve, remplacement, neutralisation (§8, §13)', () => {
+  test('réserve exclue des tirages ; question compromise remplacée ou neutralisée selon l’état de l’épreuve', async () => {
+    const ped = await login('pedagogie@concours.ci', 'Pedago@2027');
+    // Épreuve de test pas encore composée, avec une question A
+    const [src] = await q("SELECT eq.question_id, x.* FROM exam_questions eq JOIN exams x ON x.id = eq.exam_id JOIN questions qq ON qq.id = eq.question_id WHERE qq.status = 'validated' LIMIT 1");
+    const [qa] = await q('SELECT * FROM questions WHERE id = ?', [src.question_id]);
+    const ins = await q(
+      `INSERT INTO exams (edition_id, subject_id, level_id, series_id, phase, title, duration_minutes, window_start, window_end, max_score, status)
+       VALUES (?,?,?,?, 'qualification', 'Épreuve test fuite', 30, NOW(), DATE_ADD(NOW(), INTERVAL 7 DAY), 100, 'draft')`,
+      [src.edition_id, qa.subject_id, qa.level_id, qa.series_id]
+    );
+    const draftExam = ins.insertId;
+    await q('INSERT INTO exam_questions (exam_id, question_id, points, position) VALUES (?,?,?,1)', [draftExam, qa.id, qa.points]);
+    // Question de réserve équivalente (même matière, niveau, difficulté), jamais utilisée
+    const [res] = await q(
+      `INSERT INTO questions (subject_id, level_id, series_id, chapter, competence, difficulty, type, content, points, version, status, created_by)
+       SELECT subject_id, level_id, series_id, chapter, competence, difficulty, type, CONCAT('[Réserve] ', content), points, 1, 'validated', created_by FROM questions WHERE id = ?`, [qa.id]
+    ).then((r) => [r]);
+    assert.equal((await call('PATCH', `/questions/${res.insertId}/reserve`, ped, { is_reserve: true })).status, 200);
+    // Une question déjà utilisée ne peut pas devenir réserve
+    assert.equal((await call('PATCH', `/questions/${qa.id}/reserve`, ped, { is_reserve: true })).status, 400);
+
+    // Fuite déclarée : épreuve non composée → remplacement par la réserve ; épreuve composée → neutralisation
+    const r = await call('POST', `/questions/${qa.id}/compromise`, ped, { reason: 'Sujet diffusé sur un réseau social' });
+    assert.equal(r.status, 200);
+    const draft = r.body.report.find((x) => x.exam_id === draftExam);
+    assert.equal(draft.action, 'replaced');
+    assert.equal(draft.replacement_id, res.insertId, 'la question de réserve est utilisée en priorité');
+    const [now] = await q('SELECT question_id FROM exam_questions WHERE exam_id = ?', [draftExam]);
+    assert.equal(now.question_id, res.insertId);
+    const attempted = r.body.report.find((x) => x.exam_id === src.id);
+    assert.ok(['neutralized', 'unchanged', 'replaced'].includes(attempted.action));
+    if (attempted.action === 'neutralized') {
+      const [eq] = await q('SELECT neutralized FROM exam_questions WHERE exam_id = ? AND question_id = ?', [src.id, qa.id]);
+      assert.equal(eq.neutralized, 1);
+    }
+    // La question compromise ne peut plus être revalidée ni modifiée ; la réserve est consommée
+    assert.equal((await call('PATCH', `/questions/${qa.id}/status`, ped, { status: 'validated' })).status, 403);
+    assert.equal((await q('SELECT is_reserve FROM questions WHERE id = ?', [res.insertId]))[0].is_reserve, 0);
+    assert.ok((await q("SELECT 1 FROM audit_logs WHERE action = 'question.compromise' AND target_id = ?", [String(qa.id)])).length);
+    // Un correcteur n'a pas accès à la banque
+    const corr = await login('correcteur1@concours.ci', 'Jury@2027');
+    assert.equal((await call('POST', `/questions/${res.insertId}/compromise`, corr, { reason: 'tentative' })).status, 403);
+  });
+});
+
+describe('Données personnelles : conservation, accès, suppression (§8)', () => {
+  test('export, anonymisation individuelle et par édition échue ; notes conservées ; accès réservé', async () => {
+    const sa = await login(process.env.SUPERADMIN_EMAIL, process.env.SUPERADMIN_PASSWORD);
+    const orga = await login('organisation@concours.ci', 'Orga@2027');
+    assert.equal((await call('GET', '/privacy/overview', orga)).status, 403, 'réservé à l’administration');
+    const ov = (await call('GET', '/privacy/overview', sa)).body;
+    assert.equal(ov.retention_months, 24);
+    // Édition en cours : anonymisation refusée
+    const current = ov.editions[0];
+    assert.equal((await call('POST', `/privacy/editions/${current.id}/anonymize`, sa, { confirm: 'ANONYMISER' })).status, 400);
+
+    // Droit d'accès puis droit de suppression pour un candidat avec compte
+    const [st] = await q('SELECT st.id, st.user_id, st.candidate_number, st.school_id FROM students st JOIN results r ON r.student_id = st.id WHERE st.user_id IS NOT NULL LIMIT 1');
+    const exp = await call('GET', `/privacy/students/${st.id}/export`, sa);
+    assert.equal(exp.status, 200);
+    assert.equal(exp.body.candidat.candidate_number, st.candidate_number);
+    assert.ok(Array.isArray(exp.body.resultats) && exp.body.resultats.length);
+    const [scoreBefore] = await q('SELECT COUNT(*) AS n, SUM(score) AS total FROM results WHERE student_id = ?', [st.id]);
+    assert.equal((await call('POST', `/privacy/students/${st.id}/anonymize`, sa, { reason: 'court' })).status, 400, 'motif obligatoire');
+    assert.equal((await call('POST', `/privacy/students/${st.id}/anonymize`, sa, { reason: 'Demande écrite du responsable légal reçue le 02/01' })).status, 200);
+    const [anon] = await q('SELECT first_name, last_name, birth_date, anonymized_at FROM students WHERE id = ?', [st.id]);
+    assert.equal(anon.last_name, `ANONYME-${st.id}`);
+    assert.equal(anon.birth_date, null);
+    assert.ok(anon.anonymized_at);
+    const [u] = await q('SELECT email, phone, status FROM users WHERE id = ?', [st.user_id]);
+    assert.deepEqual([u.email, u.phone, u.status], [null, null, 'suspended']);
+    const [scoreAfter] = await q('SELECT COUNT(*) AS n, SUM(score) AS total FROM results WHERE student_id = ?', [st.id]);
+    assert.deepEqual(scoreAfter, scoreBefore, 'notes et classements conservés');
+    assert.equal((await call('POST', `/privacy/students/${st.id}/anonymize`, sa, { reason: 'Deuxième demande identique' })).status, 400);
+
+    // Édition ancienne, clôturée et échue : anonymisation complète
+    const ed = await q("INSERT INTO editions (name, year, registration_start, registration_end, qualif_start, qualif_end, final_date, status) VALUES ('Édition 2020', 2020, '2019-11-01', '2019-12-01', '2020-01-10 08:00', '2020-02-10 18:00', '2020-04-01', 'closed')");
+    const [lv] = await q('SELECT id FROM levels LIMIT 1');
+    await q("INSERT INTO students (school_id, edition_id, candidate_number, first_name, last_name, level_id, status) VALUES (?, ?, 'CIE-2020-0001', 'Awa', 'KONÉ', ?, 'verified')", [st.school_id, ed.insertId, lv.id]);
+    assert.equal((await call('POST', `/privacy/editions/${ed.insertId}/anonymize`, sa, { confirm: 'oui' })).status, 400, 'confirmation explicite exigée');
+    const r = await call('POST', `/privacy/editions/${ed.insertId}/anonymize`, sa, { confirm: 'ANONYMISER' });
+    assert.equal(r.body.anonymized, 1);
+    assert.equal((await q("SELECT COUNT(*) AS n FROM students WHERE edition_id = ? AND last_name = 'KONÉ'", [ed.insertId]))[0].n, 0);
+  });
+});
+
+describe('Double authentification obligatoire pour l’administration et les jurys (§8)', () => {
+  test('accès bloqué tant que la 2FA n’est pas configurée ; candidats non concernés ; désactivation interdite', async () => {
+    process.env.MFA_ENFORCE = 'true';
+    try {
+      // Point de départ : compte de jury sans 2FA (un test précédent l'a activée sur ce compte)
+      await q("UPDATE users SET totp_enabled = 0, totp_secret = NULL, locked_until = NULL, failed_logins = 0 WHERE email = 'correcteur2@concours.ci'");
+      const corr = await login('correcteur2@concours.ci', 'Jury@2027');
+      const me = (await call('GET', '/auth/me', corr)).body.user;
+      assert.equal(me.mfa_required, true);
+      assert.equal(me.mfa_setup_required, true);
+      // Espace bloqué (code explicite), mais la configuration reste possible
+      const blocked = await call('GET', '/grading/queue', corr);
+      assert.equal(blocked.status, 403);
+      assert.equal(blocked.body.code, 'mfa_setup_required');
+      const setup = (await call('POST', '/auth/2fa/setup', corr)).body;
+      assert.ok(setup.secret);
+      assert.equal((await call('POST', '/auth/2fa/enable', corr, { code: totp.codeAt(setup.secret, Math.floor(Date.now() / 30000)) })).status, 200);
+      // Activée : l'accès est rétabli après une connexion avec code
+      const step1 = (await call('POST', '/auth/login', null, { identifier: 'correcteur2@concours.ci', password: 'Jury@2027' })).body;
+      assert.equal(step1.mfa_required, true);
+      const full = (await call('POST', '/auth/mfa', null, { mfa_token: step1.mfa_token, code: totp.codeAt(setup.secret, Math.floor(Date.now() / 30000)) })).body;
+      assert.notEqual((await call('GET', '/grading/queue', full.token)).status, 403);
+      // Désactivation interdite pour ce rôle
+      const dis = await call('POST', '/auth/2fa/disable', full.token, { password: 'Jury@2027', code: totp.codeAt(setup.secret, Math.floor(Date.now() / 30000)) });
+      assert.equal(dis.status, 403);
+      // Rôles non concernés (candidat, établissement) : aucun blocage
+      const school = await login('etablissement@concours.ci', 'Ecole@2027');
+      const sm = (await call('GET', '/auth/me', school)).body.user;
+      assert.equal(sm.mfa_required, false);
+      assert.equal((await call('GET', '/dashboard', school)).status, 200);
+    } finally {
+      delete process.env.MFA_ENFORCE;
+      await q("UPDATE users SET totp_enabled = 0, totp_secret = NULL WHERE email = 'correcteur2@concours.ci'");
+    }
+  });
+});
+
+describe('Géographie : 14 districts et 31 régions', () => {
+  test('référentiel complet ; région obligatoire et cohérente avec le district (sauf districts autonomes)', async () => {
+    const ref = (await call('GET', '/public/referentials')).body;
+    assert.equal(ref.regions.length, 14, '14 districts');
+    assert.equal(ref.admin_regions.length, 31, '31 régions');
+    const gbeke = ref.admin_regions.find((r) => r.name === 'Gbêkê');
+    assert.equal(ref.regions.find((d) => d.id === gbeke.district_id).name, 'Vallée du Bandama');
+    const abidjan = ref.regions.find((d) => d.name === 'Abidjan');
+    const poro = ref.admin_regions.find((r) => r.name === 'Poro');
+    const orga = await login('organisation@concours.ci', 'Orga@2027');
+    const base = { name: 'Lycée test géographie', type: 'public', city: 'Bouaké' };
+    // District non autonome sans région → refusé ; région d'un autre district → refusé
+    assert.equal((await call('POST', '/schools', orga, { ...base, region_id: gbeke.district_id })).status, 400);
+    assert.equal((await call('POST', '/schools', orga, { ...base, region_id: gbeke.district_id, admin_region_id: poro.id })).status, 400);
+    // Correct
+    const ok = await call('POST', '/schools', orga, { ...base, region_id: gbeke.district_id, admin_region_id: gbeke.id });
+    assert.equal(ok.status, 201);
+    assert.equal((await call('GET', `/schools/${ok.body.id}`, orga)).body.admin_region, 'Gbêkê');
+    // District autonome : pas de région (valeur vide acceptée)
+    const auto = await call('POST', '/schools', orga, { ...base, name: 'Lycée test Abidjan', city: 'Abidjan', region_id: abidjan.id, admin_region_id: '' });
+    assert.equal(auto.status, 201);
+    // Données de démonstration : établissements hors districts autonomes tous rattachés
+    const [{ n }] = await q('SELECT COUNT(*) AS n FROM schools s WHERE s.admin_region_id IS NULL AND EXISTS (SELECT 1 FROM admin_regions ar WHERE ar.district_id = s.region_id) AND s.name NOT LIKE \'%test%\'');
+    assert.equal(n, 0);
+  });
+});
+
+describe('Terminale : une épreuve et un classement par série (§5.3)', () => {
+  test('série obligatoire en Terminale, interdite en 3e, matière cohérente ; candidats limités à leur série', async () => {
+    const ped = await login('pedagogie@concours.ci', 'Pedago@2027');
+    const ref = (await call('GET', '/public/referentials')).body;
+    const tle = ref.levels.find((l) => l.code === 'TLE');
+    const l3 = ref.levels.find((l) => l.code === '3E');
+    const A = ref.series.find((s) => s.code === 'A');
+    const C = ref.series.find((s) => s.code === 'C');
+    const pc = ref.subjects.find((s) => s.code === 'PC');
+    const [ed] = await q('SELECT id FROM editions ORDER BY year DESC LIMIT 1');
+    const base = { edition_id: ed.id, subject_id: pc.id, title: 'Test séries', duration_minutes: 60, window_start: '2027-03-01T08:00', window_end: '2027-03-02T18:00' };
+    assert.equal((await call('POST', '/exams', ped, { ...base, level_id: tle.id })).status, 400, 'série obligatoire en Terminale');
+    const noPcInA = await call('POST', '/exams', ped, { ...base, level_id: tle.id, series_id: A.id });
+    assert.equal(noPcInA.status, 400);
+    assert.match(noPcInA.body.error, /série A/i);
+    assert.equal((await call('POST', '/exams', ped, { ...base, level_id: l3.id, series_id: C.id })).status, 400, 'pas de série en 3e');
+    assert.equal((await call('POST', '/exams', ped, { ...base, level_id: tle.id, series_id: C.id })).status, 201);
+    // Données : toutes les épreuves de Terminale ont une série, et aucune copie d'une autre série
+    const [{ n }] = await q("SELECT COUNT(*) AS n FROM exams x JOIN levels l ON l.id = x.level_id AND l.code = 'TLE' WHERE x.series_id IS NULL");
+    assert.equal(n, 0);
+    const [{ wrong }] = await q('SELECT COUNT(*) AS wrong FROM attempts a JOIN exams x ON x.id = a.exam_id JOIN students st ON st.id = a.student_id WHERE x.series_id IS NOT NULL AND x.series_id <> st.series_id');
+    assert.equal(wrong, 0);
+  });
+});
+
+describe('Plan du programme et couverture de la banque', () => {
+  test('plan complet par niveau et série, couverture calculée sur les questions validées, plan modifiable', async () => {
+    const ped = await login('pedagogie@concours.ci', 'Pedago@2027');
+    const cov = (await call('GET', '/questions/coverage', ped)).body;
+    assert.equal(cov.summary.total, 92);
+    // Terminale : Mathématiques par série (A, C, D), Physique-Chimie seulement en C et D
+    const series = (s) => [...new Set(cov.chapters.filter((c) => c.subject === s && c.level === 'Terminale').map((c) => c.series))].sort();
+    assert.deepEqual(series('Mathématiques'), ['A', 'C', 'D']);
+    assert.deepEqual(series('Physique-Chimie'), ['C', 'D']);
+    assert.ok(cov.off_plan.some((o) => o.chapter === 'Proposition'), 'chapitres hors plan signalés');
+    // Une question validée sur un chapitre du plan augmente la couverture
+    const ch = cov.chapters.find((c) => c.level === '3e' && c.subject === 'Mathématiques' && c.chapter === 'Trigonométrie');
+    assert.equal(ch.validated_questions, 0);
+    await q("INSERT INTO questions (subject_id, level_id, chapter, difficulty, type, content, points, version, status) VALUES (?, ?, 'Trigonométrie', 2, 'mcq', 'cos 60° = ?', 5, 1, 'validated')", [ch.subject_id, ch.level_id]);
+    const after = (await call('GET', '/questions/coverage', ped)).body.chapters.find((c) => c.id === ch.id);
+    assert.equal(after.validated_questions, 1);
+    assert.equal(Number(after.medium), 1);
+    // Modification du plan par la pédagogie ; refusée à un correcteur
+    assert.equal((await call('PATCH', `/questions/curriculum/${ch.id}`, ped, { target_questions: 10, validated: true })).status, 200);
+    assert.equal((await q('SELECT target_questions, validated FROM curriculum_chapters WHERE id = ?', [ch.id]))[0].target_questions, 10);
+    const corr = await login('correcteur1@concours.ci', 'Jury@2027');
+    assert.equal((await call('GET', '/questions/coverage', corr)).status, 403);
+    // /questions/:id fonctionne toujours (la route ne capture plus « coverage »)
+    assert.equal((await call('GET', `/questions/${ch.id}`, ped)).status !== 500, true);
+  });
+});

@@ -79,4 +79,13 @@ const contactLimiter = rateLimit({
   message: { error: 'Vous avez envoyé plusieurs messages récemment. Merci de réessayer dans une heure.' },
 });
 
-module.exports = { apiLimiter, loginLimiter, loginIpCeiling, feedbackLimiter, contactLimiter };
+/** Dons : 15 demandes de paiement / heure par IP (empêche de créer des milliers de dons « en attente »). */
+const donationLimiter = rateLimit({
+  ...common,
+  windowMs: 60 * 60 * 1000,
+  limit: 15,
+  keyGenerator: (req) => `don-ip:${ipKey(req)}`,
+  message: { error: 'Trop de tentatives de don depuis ce réseau. Réessayez dans une heure.' },
+});
+
+module.exports = { apiLimiter, loginLimiter, loginIpCeiling, feedbackLimiter, contactLimiter, donationLimiter };

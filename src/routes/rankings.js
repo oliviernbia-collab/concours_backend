@@ -40,7 +40,9 @@ router.get('/schools', async (req, res) => {
                           AND re.student_id = r.student_id AND re.qualified = 1)) AS qualified
        FROM results r JOIN students st ON st.id = r.student_id JOIN schools sc ON sc.id = st.school_id
        JOIN regions rg ON rg.id = sc.region_id
-      WHERE r.exam_id = ? GROUP BY sc.id ORDER BY average DESC, participants DESC`, [req.query.exam_id]
+      WHERE r.exam_id = ?
+      -- Toutes les colonnes affichées sont regroupées : requête valide en mode strict (ONLY_FULL_GROUP_BY de MySQL 8)
+      GROUP BY sc.id, sc.name, sc.code, rg.name ORDER BY average DESC, participants DESC`, [req.query.exam_id]
   );
   let pos = 0;
   const ranked = rows.map((r) => ({ ...r, position: r.participants >= MIN ? ++pos : null }));

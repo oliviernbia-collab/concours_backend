@@ -90,10 +90,32 @@ const examSchema = z.object({
   shuffle_questions: z.boolean().default(true),
 });
 
+/**
+ * Règle des séries (§5.3) : une épreuve de Terminale vise UNE série (classement séparé par série) ;
+ * la matière doit être évaluée dans cette série ; une épreuve de 3e n'a pas de série.
+ */
+const { SUBJECTS_BY_SERIES } = require('../config/series');
+async function checkSeries({ level_id: levelId, series_id: seriesId, subject_id: subjectId }) {
+  const level = await one('SELECT code FROM levels WHERE id = ?', [levelId]);
+  if (!level) throw badRequest('Niveau inconnu');
+  const series = await query('SELECT id, code, name FROM series WHERE level_id = ?', [levelId]);
+  if (!series.length) {
+    if (seriesId) throw badRequest('Ce niveau n’a pas de série : laissez le champ « Série » vide.');
+    return null;
+  }
+  const se = series.find((x) => x.id === Number(seriesId));
+  if (!se) throw badRequest(`Choisissez la série de l’épreuve (${series.map((x) => x.code).join(', ')}) : chaque série a son épreuve et son classement.`);
+  const subject = await one('SELECT code, name FROM subjects WHERE id = ?', [subjectId]);
+  const allowed = SUBJECTS_BY_SERIES[se.code];
+  if (subject && allowed && !allowed.includes(subject.code)) throw badRequest(`${subject.name} n’est pas évalué(e) en ${se.name}.`);
+  return se.id;
+}
+
 // POST /exams — création d'une épreuve (brouillon).
 router.post('/', requireRole(...MANAGERS), validate(examSchema), async (req, res) => {
   const b = req.body;
   if (new Date(b.window_end) <= new Date(b.window_start)) throw badRequest('La fenêtre de fin doit être après le début');
+  b.series_id = await checkSeries(b);
   const r = await query(
     `INSERT INTO exams (edition_id, subject_id, level_id, series_id, phase, title, instructions, duration_minutes, window_start, window_end, max_score, shuffle_questions)
      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -112,6 +134,10 @@ router.put('/:id', requireRole(...MANAGERS), validatePartial(examSchema), async 
   if (started) {
     const locked = ['duration_minutes', 'max_score', 'subject_id', 'level_id', 'series_id'].filter((k) => b[k] !== undefined && Number(b[k] ?? 0) !== Number(e[k] ?? 0));
     if (locked.length) throw forbidden(`Des candidats ont déjà composé : impossible de modifier ${locked.join(', ')}`);
+  }
+  if (['level_id', 'series_id', 'subject_id'].some((k) => k in b)) {
+    // Cohérence niveau / série / matière avec les valeurs finales
+    b.series_id = await checkSeries({ level_id: b.level_id ?? e.level_id, series_id: 'series_id' in b ? b.series_id : e.series_id, subject_id: b.subject_id ?? e.subject_id });
   }
   for (const k of ['window_start', 'window_end']) if (b[k]) b[k] = new Date(b[k]);
   if (b.shuffle_questions !== undefined) b.shuffle_questions = b.shuffle_questions ? 1 : 0;
@@ -153,7 +179,8 @@ router.post('/:id/draw', requireRole('pedagogie'), validate(z.object({
   for (const [diff, n] of [[1, req.body.easy], [2, req.body.medium], [3, req.body.hard]]) {
     if (!n) continue;
     const pool = await query(
-      `SELECT id, points FROM questions WHERE status='validated' AND subject_id=? AND level_id=? AND (series_id IS NULL OR series_id <=> ?) AND difficulty=?`,
+      // Les questions de réserve restent de côté (remplacement en cas de fuite)
+      `SELECT id, points FROM questions WHERE status='validated' AND is_reserve = 0 AND subject_id=? AND level_id=? AND (series_id IS NULL OR series_id <=> ?) AND difficulty=?`,
       [e.subject_id, e.level_id, e.series_id, diff]
     );
     if (pool.length < n) throw badRequest(`Banque insuffisante : ${pool.length} question(s) de difficulté ${diff} disponible(s), ${n} demandée(s)`);

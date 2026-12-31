@@ -10,10 +10,11 @@ const jwt = require('jsonwebtoken');
 const { signToken, loadUser, authenticate } = require('../middleware/auth');
 const { jwtSecret } = require('../config/env');
 const totp = require('../utils/totp');
+const { checkAdminRegion } = require('../utils/geo');
 const { validate } = require('../middleware/validate');
 const { audit } = require('../utils/audit');
 const { notifyRoles } = require('../utils/notify');
-const { unauthorized, badRequest, conflict } = require('../utils/errors');
+const { unauthorized, badRequest, conflict, forbidden } = require('../utils/errors');
 
 const MAX_FAILED = 5;
 const DUMMY_HASH = bcrypt.hashSync('dummy-password-for-timing', 12);
@@ -111,6 +112,8 @@ router.post('/2fa/enable', authenticate, validate(z.object({ code: z.string().tr
 router.post('/2fa/disable', authenticate, validate(z.object({ password: z.string().min(1), code: z.string().trim().regex(/^\d{6}$/, 'Code à 6 chiffres') })), async (req, res) => {
   const u = await one('SELECT password_hash, totp_secret, totp_enabled FROM users WHERE id = ?', [req.user.id]);
   if (!u.totp_enabled) throw badRequest('La double authentification n’est pas activée');
+  // Rôles sensibles : la 2FA est obligatoire, elle ne peut pas être désactivée (changement de téléphone : réinitialisation par l'administration)
+  if (req.user.mfa_required) throw forbidden('Double authentification obligatoire pour votre rôle : elle ne peut pas être désactivée. En cas de changement de téléphone, demandez une réinitialisation à l’administration.');
   if (!(await bcrypt.compare(req.body.password, u.password_hash))) throw badRequest('Mot de passe incorrect');
   if (!totp.verify(u.totp_secret, req.body.code)) throw badRequest('Code incorrect');
   await query('UPDATE users SET totp_enabled = 0, totp_secret = NULL WHERE id = ?', [req.user.id]);
@@ -151,21 +154,21 @@ router.post('/change-password', authenticate, validate(pwdSchema), async (req, r
  * PUT    /auth/avatar  { image: "data:image/jpeg;base64,…" } : ajoute ou remplace la photo
  * DELETE /auth/avatar                                          : retire la photo (retour aux initiales)
  * -------------------------------------------------------------------------- */
-const { saveAvatar, removeAvatar } = require('../utils/avatar');
+const { saveAvatar, removeAvatar, urlOf } = require('../utils/avatar');
 
 router.put('/avatar', authenticate, validate(z.object({ image: z.string().min(20).max(180000) })), async (req, res) => {
-  const name = saveAvatar(req.body.image); // contrôle du type réel et de la taille
+  const name = await saveAvatar(req.body.image); // contrôle du type réel et de la taille, puis Cloudinary ou disque
   const old = await one('SELECT avatar_file FROM users WHERE id = ?', [req.user.id]);
   await query('UPDATE users SET avatar_file = ? WHERE id = ?', [name, req.user.id]);
-  removeAvatar(old?.avatar_file);
+  await removeAvatar(old?.avatar_file);
   await audit(req, 'user.avatar_update', 'user', req.user.id);
-  res.json({ ok: true, avatar_url: `/avatars/${name}` });
+  res.json({ ok: true, avatar_url: urlOf(name, '/avatars') });
 });
 
 router.delete('/avatar', authenticate, async (req, res) => {
   const old = await one('SELECT avatar_file FROM users WHERE id = ?', [req.user.id]);
   await query('UPDATE users SET avatar_file = NULL WHERE id = ?', [req.user.id]);
-  removeAvatar(old?.avatar_file);
+  await removeAvatar(old?.avatar_file);
   await audit(req, 'user.avatar_delete', 'user', req.user.id);
   res.json({ ok: true, avatar_url: null });
 });
@@ -174,8 +177,9 @@ router.delete('/avatar', authenticate, async (req, res) => {
 const schoolSignup = z.object({
   school_name: z.string().trim().min(3).max(160),
   school_type: z.enum(['public', 'prive', 'confessionnel']),
-  region_id: z.coerce.number().int().positive(),
-  district: z.string().trim().max(80).optional(),
+  region_id: z.coerce.number().int().positive(), // district
+  admin_region_id: z.preprocess((v) => (v === '' || v === undefined ? null : v), z.coerce.number().int().positive().nullable()).optional(), // région (hors districts autonomes)
+  district: z.string().trim().max(80).optional(), // commune / localité
   city: z.string().trim().min(2).max(80),
   school_phone: z.string().trim().max(30).optional(),
   principal_name: z.string().trim().min(3).max(120),
@@ -188,6 +192,7 @@ const schoolSignup = z.object({
 });
 
 router.post('/register-school', loginLimiter, validate(schoolSignup), async (req, res) => {
+  const adminRegionId = await checkAdminRegion(req.body.region_id, req.body.admin_region_id); // région cohérente avec le district
   const b = req.body;
   if (await one('SELECT id FROM users WHERE email = ? OR phone = ?', [b.email, b.phone])) {
     throw conflict('Un compte existe déjà avec cet e-mail ou ce téléphone.');
@@ -198,9 +203,9 @@ router.post('/register-school', loginLimiter, validate(schoolSignup), async (req
     const [[{ n }]] = await conn.query('SELECT COUNT(*) AS n FROM schools');
     const code = `CI-${region.name.slice(0, 3).toUpperCase().normalize('NFD').replace(/[̀-ͯ]/g, '')}-${String(n + 1).padStart(4, '0')}`;
     const [s] = await conn.query(
-      `INSERT INTO schools (name, code, type, region_id, district, city, email, phone, principal_name, status)
-       VALUES (?,?,?,?,?,?,?,?,?, 'pending')`,
-      [b.school_name, code, b.school_type, b.region_id, b.district || null, b.city, b.email, b.school_phone || b.phone, b.principal_name]
+      `INSERT INTO schools (name, code, type, region_id, admin_region_id, district, city, email, phone, principal_name, status)
+       VALUES (?,?,?,?,?,?,?,?,?,?, 'pending')`,
+      [b.school_name, code, b.school_type, b.region_id, adminRegionId, b.district || null, b.city, b.email, b.school_phone || b.phone, b.principal_name]
     );
     const hash = await bcrypt.hash(b.password, 12);
     const [u] = await conn.query(

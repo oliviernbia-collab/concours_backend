@@ -74,7 +74,8 @@ router.get('/events/:id', requireRole(...ORG, 'surveillant', 'pedagogie', 'corre
   // Feuille de présence
   e.convocations = await query(
     `SELECT c.id, c.student_id, c.code, c.seat_number, c.final_score, c.final_rank, st.candidate_number, st.first_name, st.last_name, sc.name AS school,
-            COALESCE(at.present,0) AS present, COALESCE(at.identity_checked,0) AS identity_checked, at.checked_at
+            COALESCE(at.present,0) AS present, COALESCE(at.identity_checked,0) AS identity_checked, at.checked_at,
+            COALESCE(at.status,'pending') AS attendance_status, at.arrival_time, at.reason AS attendance_reason
        FROM convocations c JOIN students st ON st.id = c.student_id JOIN schools sc ON sc.id = st.school_id
        LEFT JOIN attendance at ON at.convocation_id = c.id WHERE c.final_event_id = ? ORDER BY c.seat_number`, [e.id]
   );
@@ -92,12 +93,14 @@ const eventSchema = z.object({
   subject_id: z.coerce.number().int().positive(), level_id: z.coerce.number().int().positive(),
   event_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), start_time: z.string().regex(/^\d{2}:\d{2}/), end_time: z.string().regex(/^\d{2}:\d{2}/),
   instructions: z.string().max(5000).nullish(),
+  // Tolérance de retard : au-delà, le candidat n'est plus admis (règle annoncée sur la convocation)
+  late_tolerance_minutes: z.coerce.number().int().min(0).max(60).default(15),
 });
 router.post('/events', requireRole(...ORG), validate(eventSchema), async (req, res) => {
   const b = req.body;
   const r = await query(
-    'INSERT INTO final_events (edition_id, venue_id, subject_id, level_id, event_date, start_time, end_time, instructions) VALUES (?,?,?,?,?,?,?,?)',
-    [b.edition_id, b.venue_id, b.subject_id, b.level_id, b.event_date, b.start_time, b.end_time, b.instructions || null]
+    'INSERT INTO final_events (edition_id, venue_id, subject_id, level_id, event_date, start_time, end_time, late_tolerance_minutes, instructions) VALUES (?,?,?,?,?,?,?,?,?)',
+    [b.edition_id, b.venue_id, b.subject_id, b.level_id, b.event_date, b.start_time, b.end_time, b.late_tolerance_minutes, b.instructions || null]
   );
   await audit(req, 'final.create', 'final_event', r.insertId);
   res.status(201).json({ id: r.insertId });
@@ -127,22 +130,79 @@ router.post('/events/:id/convocations', requireRole(...ORG), async (req, res) =>
   });
   await audit(req, 'final.convocations', 'final_event', e.id, { created });
   await notify(qualified.map((q) => q.user_id), 'Convocation à la finale',
-    `Finale de ${e.subject} (${e.level}) le ${new Date(e.event_date).toLocaleDateString('fr-FR')} à ${e.start_time.slice(0, 5)} — ${e.venue}, ${e.city}. Munissez-vous d'une pièce d'identité scolaire.`, 'convocation');
+    `Finale de ${e.subject} (${e.level}) le ${new Date(e.event_date).toLocaleDateString('fr-FR')} à ${e.start_time.slice(0, 5)} — ${e.venue}, ${e.city}. Munissez-vous d'une pièce d'identité scolaire. Au-delà de ${e.late_tolerance_minutes} min de retard, l'accès à la salle est refusé (sauf cas de force majeure justifié).`, 'convocation');
   res.json({ ok: true, created, qualified: qualified.length });
 });
 
-/** Pointage de présence par le surveillant (vérification d'identité selon la procédure approuvée). */
-router.patch('/convocations/:id/attendance', requireRole('surveillant', ...ORG), validate(z.object({ present: z.boolean(), identity_checked: z.boolean().default(false) })), async (req, res) => {
-  const c = await one('SELECT c.id, fe.status FROM convocations c JOIN final_events fe ON fe.id = c.final_event_id WHERE c.id = ?', [req.params.id]);
+/**
+ * Pointage de présence (§5.4 « Absence / retard ») — règles explicites appliquées par le serveur :
+ *  - present      : arrivé à l'heure (au plus tard à l'heure de début)
+ *  - late         : en retard mais DANS la tolérance (late_tolerance_minutes) → admis, sans temps supplémentaire
+ *  - absent       : non présenté, ou arrivé au-delà de la tolérance → non admis
+ *  - excused      : absence justifiée (force majeure) — motif obligatoire ; décision de reprogrammation par l'organisation
+ *  - disqualified : exclusion (fraude, comportement…) — motif obligatoire, décision réservée à l'organisation,
+ *                   incident consigné automatiquement
+ * Seuls les statuts present / late permettent de recevoir une note de finale.
+ */
+const ATTENDANCE = ['present', 'late', 'absent', 'excused', 'disqualified'];
+const toMinutes = (t) => { const [h, m] = String(t).split(':').map(Number); return h * 60 + m; };
+
+router.patch('/convocations/:id/attendance', requireRole('surveillant', ...ORG), validate(z.object({
+  // Ancien format accepté : { present: true|false }
+  status: z.enum(ATTENDANCE).optional(),
+  present: z.boolean().optional(),
+  identity_checked: z.boolean().default(false),
+  arrival_time: z.string().regex(/^\d{2}:\d{2}/, 'Heure d’arrivée invalide (HH:MM)').nullish(),
+  reason: z.string().trim().max(500).nullish(),
+})), async (req, res) => {
+  const c = await one(
+    `SELECT c.id, c.student_id, fe.id AS event_id, fe.status, fe.start_time, fe.late_tolerance_minutes
+       FROM convocations c JOIN final_events fe ON fe.id = c.final_event_id WHERE c.id = ?`, [req.params.id]
+  );
   if (!c) throw notFound('Convocation introuvable');
   if (c.status === 'done' && !hasRole(req.user, ...ORG)) throw forbidden('Session clôturée');
-  await query(
-    `INSERT INTO attendance (convocation_id, present, identity_checked, checked_by, checked_at) VALUES (?,?,?,?,NOW())
-     ON DUPLICATE KEY UPDATE present = VALUES(present), identity_checked = VALUES(identity_checked), checked_by = VALUES(checked_by), checked_at = NOW()`,
-    [c.id, req.body.present ? 1 : 0, req.body.identity_checked ? 1 : 0, req.user.id]
-  );
-  await audit(req, 'final.attendance', 'convocation', c.id, req.body);
-  res.json({ ok: true });
+  const b = req.body;
+  let status = b.status || (b.present === false ? 'absent' : 'present');
+  const reason = b.reason || null;
+  let arrival = b.arrival_time ? b.arrival_time.slice(0, 5) : null;
+
+  if (status === 'present' || status === 'late') {
+    if (!arrival) arrival = new Date().toISOString().slice(11, 16); // heure GMT d'Abidjan
+    const delay = toMinutes(arrival) - toMinutes(c.start_time);
+    if (delay > c.late_tolerance_minutes) {
+      throw badRequest(`Retard de ${delay} min, au-delà de la tolérance de ${c.late_tolerance_minutes} min : le candidat ne peut pas être admis. Pointez-le « absent », ou « absence justifiée » avec un motif en cas de force majeure.`);
+    }
+    status = delay > 0 ? 'late' : 'present'; // le statut découle de l'heure d'arrivée
+  } else {
+    arrival = status === 'absent' ? null : arrival;
+  }
+  if ((status === 'excused' || status === 'disqualified') && (!reason || reason.length < 5)) {
+    throw badRequest(status === 'excused' ? 'Indiquez le motif de l’absence justifiée.' : 'Indiquez le motif de la disqualification.');
+  }
+  if (status === 'disqualified' && !hasRole(req.user, ...ORG)) {
+    throw forbidden('La disqualification est une décision du comité d’organisation : consignez un incident, l’organisation statuera.');
+  }
+  const admitted = status === 'present' || status === 'late';
+  await transaction(async (conn) => {
+    await conn.query(
+      `INSERT INTO attendance (convocation_id, status, present, identity_checked, arrival_time, reason, checked_by, checked_at) VALUES (?,?,?,?,?,?,?,NOW())
+       ON DUPLICATE KEY UPDATE status = VALUES(status), present = VALUES(present), identity_checked = VALUES(identity_checked),
+         arrival_time = VALUES(arrival_time), reason = VALUES(reason), checked_by = VALUES(checked_by), checked_at = NOW()`,
+      [c.id, status, admitted ? 1 : 0, admitted && b.identity_checked ? 1 : 0, arrival, reason, req.user.id]
+    );
+    // Un candidat non admis ne peut pas conserver de note de finale
+    if (!admitted) await conn.query('UPDATE convocations SET final_score = NULL, final_rank = NULL WHERE id = ?', [c.id]);
+    // Disqualification et absence justifiée : incident consigné (traçabilité de la décision)
+    if (status === 'disqualified' || status === 'excused') {
+      await conn.query('INSERT INTO incidents (final_event_id, student_id, category, description, decision, status, reported_by) VALUES (?,?,?,?,?,?,?)', [
+        c.event_id, c.student_id, status === 'disqualified' ? 'fraude' : 'absence', reason,
+        status === 'disqualified' ? 'Candidat disqualifié par décision du comité d’organisation' : 'Absence justifiée (force majeure) — reprogrammation à décider par l’organisation',
+        status === 'disqualified' ? 'resolved' : 'open', req.user.id,
+      ]);
+    }
+  });
+  await audit(req, 'final.attendance', 'convocation', c.id, { status, arrival, reason });
+  res.json({ ok: true, status, arrival_time: arrival });
 });
 
 // POST /finals/events/:id/incidents — le surveillant consigne un incident.
@@ -167,12 +227,18 @@ router.post('/events/:id/results', requireRole('pedagogie', 'correcteur', ...ORG
   const e = await one('SELECT * FROM final_events WHERE id = ?', [req.params.id]);
   if (!e) throw notFound('Session introuvable');
   if (e.status === 'done') throw forbidden('Session déjà clôturée');
+  // Notes réservées aux candidats admis (présents ou en retard dans la tolérance)
+  const admitted = new Set((await query(
+    "SELECT c.id FROM convocations c JOIN attendance at ON at.convocation_id = c.id AND at.status IN ('present','late') WHERE c.final_event_id = ?", [e.id]
+  )).map((r) => r.id));
+  const refused = req.body.scores.filter((x) => !admitted.has(x.convocation_id));
+  if (refused.length) throw badRequest(`${refused.length} note(s) refusée(s) : candidat absent, non pointé ou disqualifié.`);
   await transaction(async (conn) => {
     for (const s of req.body.scores) {
       await conn.query('UPDATE convocations SET final_score = ? WHERE id = ? AND final_event_id = ?', [s.score, s.convocation_id, e.id]);
     }
     const [rows] = await conn.query(
-      `SELECT c.id FROM convocations c JOIN attendance at ON at.convocation_id = c.id AND at.present = 1
+      `SELECT c.id FROM convocations c JOIN attendance at ON at.convocation_id = c.id AND at.status IN ('present','late')
         WHERE c.final_event_id = ? AND c.final_score IS NOT NULL ORDER BY c.final_score DESC, c.id`, [e.id]
     );
     for (const [i, r] of rows.entries()) await conn.query('UPDATE convocations SET final_rank = ? WHERE id = ?', [i + 1, r.id]);
@@ -221,7 +287,9 @@ router.get('/events/:id/attendance.pdf', requireRole('surveillant', ...ORG), asy
   });
   y += 16;
   if (y > 740) { doc.addPage(); y = 60; }
-  doc.fillColor('#334155').fontSize(9.5).text(`Total convoqués : ${rows.length}    Présents : ______    Absents : ______`, 40, y);
+  doc.fillColor('#334155').fontSize(9.5).text(`Total convoqués : ${rows.length}    Présents : ______    En retard (admis) : ______    Absents : ______`, 40, y);
+  doc.fontSize(8.5).fillColor('#64748B').text(`Règle : tolérance de retard ${e.late_tolerance_minutes} min après ${e.start_time.slice(0, 5)} ; au-delà, accès refusé (absence justifiée possible avec motif). Toute disqualification est décidée par le comité d’organisation et consignée.`, 40, y + 14, { width: 515 });
+  y += 14;
   doc.text('Nom et signature du surveillant : ________________________________', 40, y + 22);
   doc.end();
   await audit(req, 'final.attendance_pdf', 'final_event', e.id);

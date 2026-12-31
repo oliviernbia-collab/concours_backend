@@ -30,6 +30,9 @@ app.use(cors({
 }));
 // Corps JSON limité à 200 Ko (protection anti-abus), sauf pour les actualités : photo de couverture
 // jointe (600 Ko maximum une fois décodée, soit ~800 Ko en base64). Route réservée à l'organisation.
+// Webhook Jèko : corps BRUT conservé (la signature HMAC porte sur les octets exacts), monté avant tout analyseur JSON
+const donations = require('./routes/donations');
+app.post('/api/v1/webhooks/jeko', express.raw({ type: '*/*', limit: '100kb' }), (req, res, next) => donations.webhook(req, res).catch(next));
 const jsonSmall = express.json({ limit: '200kb' });
 const jsonNews = express.json({ limit: '1mb' });
 app.use((req, res, next) => (req.path.startsWith('/api/v1/content/news') ? jsonNews : jsonSmall)(req, res, next));
@@ -75,9 +78,12 @@ v1.use('/auth', require('./routes/auth'));
 v1.use('/public', require('./routes/public'));
 v1.use('/public', require('./routes/feedbacks').publicRouter); // avis : dépôt + témoignages
 v1.use('/public', require('./routes/contact').publicRouter); // bouton « Contact » : message au super administrateur
+v1.use('/public', donations.publicRouter); // « Je veux soutenir » : dons par mobile money (Jèko)
 
 // Toutes les routes suivantes exigent une session valide.
 v1.use(authenticate);
+// Double authentification obligatoire pour l'administration et les jurys (§8)
+v1.use(require('./middleware/auth').requireMfaSetup);
 v1.use('/dashboard', require('./routes/dashboard'));
 v1.use('/schools', require('./routes/schools'));
 v1.use('/students', require('./routes/students'));
@@ -96,7 +102,9 @@ v1.use('/notifications', require('./routes/notifications'));
 v1.use('/content', require('./routes/content'));
 v1.use('/feedbacks', require('./routes/feedbacks').adminRouter);
 v1.use('/contact-messages', require('./routes/contact').adminRouter); // boîte de réception du super administrateur
+v1.use('/donations', donations.adminRouter); // dons reçus : super administrateur uniquement
 v1.use('/admin', require('./routes/admin'));
+v1.use('/privacy', require('./routes/privacy')); // données personnelles : conservation, accès, suppression (§8)
 
 // Montage final + gestion des routes inconnues et des erreurs.
 app.use('/api/v1', v1);
